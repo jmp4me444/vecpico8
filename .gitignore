@@ -1,0 +1,5 @@
+build_uvm2/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
