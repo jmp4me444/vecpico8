@@ -1,6 +1,7 @@
 // uvmc2_lodepng_stub.cpp — lightweight PSRAM-backed 160x205 RGBA .p8.png decoder for UVMC2 (RP2350)
 // Uses uncached PSRAM (0x15000000..0x150E0000) via byte-safe accesses -> 0 bytes of internal SRAM heap!
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -331,6 +332,147 @@ extern "C" const volatile uint8_t *uvm2_decode_p8_png_file(const char *path) {
     }
 
     return PSRAM_CART_BUF;
+}
+
+// ---- 2 MB Uncached PSRAM Allocator for z8lua (0x15200000 .. 0x15400000) ----
+// Gives PICO-8 games a full 2 MB Lua heap (matching real PICO-8!) while keeping
+// internal SRAM 100% free for C++ / Host / PicoRam / Cart.
+struct PsramBlock {
+    volatile uint32_t size;
+    volatile uint32_t is_free;
+    PsramBlock *volatile next;
+    PsramBlock *volatile prev;
+};
+
+static constexpr uintptr_t PSRAM_LUA_BASE = 0x15200000u;
+static constexpr size_t    PSRAM_LUA_SIZE = 2u * 1024u * 1024u; // 2 MB
+static PsramBlock *s_lua_head = nullptr;
+static int s_psram_lua_ok = -1; // -1=uninit, 0=fallback SRAM, 1=PSRAM active
+static uint32_t s_ps_allocs = 0;
+static uint32_t s_ps_fail_req = 0;
+static uint32_t s_ps_blocks = 0;
+
+static void psram_lua_init(void) {
+    if (s_psram_lua_ok != -1) return;
+    if (uvm2_psram_ready != 1) { s_psram_lua_ok = 0; return; }
+    volatile uint32_t *probe = reinterpret_cast<volatile uint32_t *>(PSRAM_LUA_BASE);
+    *probe = 0xA55A1234u;
+    if (*probe != 0xA55A1234u) { s_psram_lua_ok = 0; return; }
+
+    s_lua_head = reinterpret_cast<PsramBlock *>(PSRAM_LUA_BASE);
+    s_lua_head->size    = static_cast<uint32_t>(PSRAM_LUA_SIZE - sizeof(PsramBlock));
+    s_lua_head->is_free = 1;
+    s_lua_head->next    = nullptr;
+    s_lua_head->prev    = nullptr;
+    s_psram_lua_ok = 1;
+}
+
+static void psram_free_block(PsramBlock *b) {
+    b->is_free = 1;
+    if (b->next && b->next->is_free) {
+        PsramBlock *n = b->next;
+        b->size += static_cast<uint32_t>(sizeof(PsramBlock)) + n->size;
+        b->next = n->next;
+        if (b->next) b->next->prev = b;
+    }
+    if (b->prev && b->prev->is_free) {
+        PsramBlock *p = b->prev;
+        p->size += static_cast<uint32_t>(sizeof(PsramBlock)) + b->size;
+        p->next = b->next;
+        if (p->next) p->next->prev = p;
+    }
+}
+
+static void *psram_alloc_block(size_t req) {
+    uint32_t steps = 0;
+    for (PsramBlock *b = s_lua_head; b; b = b->next) {
+        steps++;
+        uint32_t bsz = b->size;
+        if (b->is_free && bsz >= req) {
+            if (bsz >= req + sizeof(PsramBlock) + 16u) {
+                auto *nb = reinterpret_cast<PsramBlock *>(
+                    reinterpret_cast<uint8_t *>(b + 1) + req);
+                nb->size    = bsz - static_cast<uint32_t>(req) - static_cast<uint32_t>(sizeof(PsramBlock));
+                nb->is_free = 1;
+                nb->next    = b->next;
+                nb->prev    = b;
+                if (nb->next) nb->next->prev = nb;
+                b->next = nb;
+                b->size = static_cast<uint32_t>(req);
+            }
+            b->is_free = 0;
+            s_ps_allocs++;
+            return static_cast<void *>(b + 1);
+        }
+        if (steps > 20000u) break;
+    }
+    s_ps_fail_req = static_cast<uint32_t>(req);
+    s_ps_blocks = steps;
+    return nullptr;
+}
+
+extern "C" void *uvm2_psram_lua_alloc(void *, void *ptr, size_t osize, size_t nsize) {
+    psram_lua_init();
+    if (s_psram_lua_ok != 1) {
+        if (nsize == 0) { std::free(ptr); return nullptr; }
+        return std::realloc(ptr, nsize);
+    }
+
+    if (nsize == 0) {
+        if (ptr) {
+            PsramBlock *b = reinterpret_cast<PsramBlock *>(ptr) - 1;
+            psram_free_block(b);
+        }
+        return nullptr;
+    }
+
+    size_t req = (nsize + 7u) & ~size_t(7u);
+    if (!ptr) {
+        return psram_alloc_block(req);
+    }
+
+    PsramBlock *b = reinterpret_cast<PsramBlock *>(ptr) - 1;
+    if (req <= b->size) {
+        return ptr;
+    }
+    if (b->next && b->next->is_free &&
+        b->size + sizeof(PsramBlock) + b->next->size >= req) {
+        PsramBlock *n = b->next;
+        uint32_t combined = b->size + static_cast<uint32_t>(sizeof(PsramBlock)) + n->size;
+        PsramBlock *after = n->next;
+        if (combined >= req + sizeof(PsramBlock) + 16u) {
+            auto *nb = reinterpret_cast<PsramBlock *>(
+                reinterpret_cast<uint8_t *>(b + 1) + req);
+            nb->size    = combined - static_cast<uint32_t>(req) - static_cast<uint32_t>(sizeof(PsramBlock));
+            nb->is_free = 1;
+            nb->next    = after;
+            nb->prev    = b;
+            if (after) after->prev = nb;
+            b->next = nb;
+            b->size = static_cast<uint32_t>(req);
+        } else {
+            b->size = combined;
+            b->next = after;
+            if (after) after->prev = b;
+        }
+        return ptr;
+    }
+
+    void *np = psram_alloc_block(req);
+    if (!np) return nullptr;
+    size_t copy_n = (osize < nsize) ? osize : nsize;
+    volatile uint8_t *dst = static_cast<volatile uint8_t *>(np);
+    const volatile uint8_t *src = static_cast<const volatile uint8_t *>(ptr);
+    for (size_t i = 0; i < copy_n; i++) dst[i] = src[i];
+    psram_free_block(b);
+    return np;
+}
+
+extern "C" int uvm2_psram_lua_status(void) { return s_psram_lua_ok; }
+extern "C" void uvm2_psram_lua_diag(uint32_t *allocs, uint32_t *fail_req, uint32_t *blocks) {
+    if (allocs) *allocs = s_ps_allocs;
+    if (fail_req) *fail_req = s_ps_fail_req;
+    if (blocks) *blocks = s_ps_blocks;
 }
 
 // Keep lodepng stubs for unused overloads

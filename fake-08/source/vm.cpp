@@ -12,6 +12,8 @@
 #include <ctime>
 
 #include "vm.h"
+extern "C" void *uvm2_psram_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize);
+char g_vecpico8_last_err[96] = {0};
 #include "graphics.h"
 #include "fontdata.h"
 #include "cart.h"
@@ -163,8 +165,10 @@ bool _initializeLuaState(lua_State* luaState) {
     lua_gc(luaState, LUA_GCCOLLECT, 0);
 
     if (loadedBiosResult != LUA_OK) {
+        const char *m = lua_tostring(luaState, -1);
+        std::snprintf(g_vecpico8_last_err, sizeof(g_vecpico8_last_err), "BIOS:%s", m ? m : "ERR");
         Logger_Write("ERROR loading pico 8 bios\n");
-        Logger_Write("Error: %s\n", lua_tostring(luaState, -1));
+        Logger_Write("Error: %s\n", m ? m : "err");
         lua_pop(luaState, 1);
 
         return false;
@@ -299,7 +303,7 @@ Vm::Vm(
     //reset audio
     _audio->resetAudioState();
 
-    _luaState = luaL_newstate();
+    _luaState = lua_newstate(uvm2_psram_lua_alloc, nullptr);
     lua_atpanic(_luaState, panic_hook);
 
     lua_setpico8memory(_luaState, (uint8_t *)&_memory->data);
@@ -1303,6 +1307,9 @@ void Vm::vm_run() {
     if (status != LUA_OK)
     {
         char const *message = lua_tostring(_luaState, -1);
+        if (g_vecpico8_last_err[0] == '\0') {
+            std::snprintf(g_vecpico8_last_err, sizeof(g_vecpico8_last_err), "RUN:%s", message ? message : "ERR");
+        }
         Logger_Write("error in vm_run: %s\n", message);
         _cartLoadError = "Error loading cart: " + std::string(message);
         lua_pop(_luaState, 1);
